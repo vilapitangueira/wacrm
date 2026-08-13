@@ -155,6 +155,10 @@ Key pages:
 - [Architecture](https://wacrm.tech/docs/architecture)
 - [Troubleshooting](https://wacrm.tech/docs/troubleshooting)
 
+## Tracking & Attribution
+
+WACRM includes a first-party web tracker + WhatsApp click-tracking system: capture visitor/session/UTM data, generate trackable `/l/:slug` WhatsApp links, and automatically attribute inbound leads back to the campaign that produced them (including native Meta Click-to-WhatsApp ads). See **[docs/TRACKING.md](docs/TRACKING.md)** for install/usage, **[docs/ATTRIBUTION.md](docs/ATTRIBUTION.md)** for the data model, and **[docs/N8N_INTEGRATION.md](docs/N8N_INTEGRATION.md)** for wiring it into n8n. Google Ads / Meta Ads offline-conversion sync is scaffolded but not yet live — see **[docs/GOOGLE_ADS_TRACKING.md](docs/GOOGLE_ADS_TRACKING.md)** / **[docs/META_TRACKING.md](docs/META_TRACKING.md)**.
+
 ## Stack
 
 - **App** — Next.js 16 (App Router), React 19, TypeScript, Tailwind v4.

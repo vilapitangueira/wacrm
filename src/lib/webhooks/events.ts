@@ -11,6 +11,8 @@ export const WEBHOOK_EVENTS = [
   'message.received', // an inbound WhatsApp message landed
   'message.status_updated', // a sent message advanced (sent/delivered/read)
   'conversation.created', // a new conversation was opened for a contact
+  'lead.attributed', // a contact was linked to a tracking click / CTWA ad
+  'conversion.recorded', // a business outcome (lead qualified, deal won) was recorded for a contact
 ] as const;
 
 export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number];
@@ -21,6 +23,10 @@ export const WEBHOOK_EVENT_DESCRIPTIONS: Record<WebhookEvent, string> = {
   'message.status_updated':
     'A message you sent changed delivery status (sent/delivered/read/failed)',
   'conversation.created': 'A new conversation was opened',
+  'lead.attributed':
+    'A contact was linked to a tracking-link click or a Click-to-WhatsApp ad',
+  'conversion.recorded':
+    'A business outcome (lead qualified, deal won, sale) was recorded for a contact',
 };
 
 /** Type-narrow an unknown value into a valid `WebhookEvent`. */

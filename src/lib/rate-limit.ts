@@ -173,6 +173,18 @@ export const RATE_LIMITS = {
    *  capping a stampede; excess inbounds simply don't get an auto-reply
    *  (they still land in the inbox for a human). */
   aiAutoReplyAccount: { limit: 30, windowMs: 60_000 },
+  /** Public tracking collector (`/api/tracking/collect`), per-IP.
+   *  A real visitor fires this once per page view — generous headroom
+   *  (120/min) for a fast single-page-app session while bounding a
+   *  scripted flood against the public, unauthenticated endpoint.
+   *  Mirrors `invitationPeek`'s public-per-IP shape. */
+  trackingCollect: { limit: 120, windowMs: 60_000 },
+  /** `/l/:slug` WhatsApp click redirect, per-IP. Must stay generous —
+   *  this is the actual "click to WhatsApp" path and a false 429 here
+   *  directly blocks a real customer from reaching WhatsApp
+   *  (CLAUDE.md §13). 60/min per IP is far above any legitimate
+   *  human click rate while still bounding a scripted hammer. */
+  trackingRedirect: { limit: 60, windowMs: 60_000 },
 } as const;
 
 /** Test-only helper. Clears the in-memory state so unit tests don't

@@ -19,6 +19,16 @@ const h = vi.hoisted(() => ({
     afterCallbacks: [] as (() => Promise<void> | void)[],
     automationStarted: 0,
     automationCompleted: 0,
+    // --- attribution/tracking test hooks ---
+    // null => findOrCreateContact treats this as a brand-new contact
+    // (findExistingContact mock below returns null), which is what
+    // gates the attribution block on.
+    existingContact: { id: 'contact-1', name: 'Ada', phone: '15551230000' } as
+      | { id: string; name: string; phone: string }
+      | null,
+    whatsappClick: null as { id: string; tracking_link_id: string; account_id: string; visitor_id: string | null; session_id: string | null } | null,
+    conversationUpdateCalls: [] as Record<string, unknown>[],
+    contactAttributionInsertCalls: [] as Record<string, unknown>[],
   },
 }))
 
@@ -53,6 +63,7 @@ vi.mock('@supabase/supabase-js', () => ({
           }
         case 'conversations':
           // findOrCreateConversation: select().eq().eq().order().limit()
+          // Attribution/referral capture: update({...}).eq('id', ...)
           return {
             select: () => ({
               eq: () => ({
@@ -65,6 +76,61 @@ vi.mock('@supabase/supabase-js', () => ({
                       }),
                   }),
                 }),
+              }),
+            }),
+            update: (row: Record<string, unknown>) => {
+              h.state.conversationUpdateCalls.push(row)
+              return { eq: () => Promise.resolve({ data: null, error: null }) }
+            },
+          }
+        case 'whatsapp_clicks':
+          // resolveClickAttribution: select().eq().eq().maybeSingle()
+          return {
+            select: () => ({
+              eq: () => ({
+                eq: () => ({
+                  maybeSingle: () =>
+                    Promise.resolve({ data: h.state.whatsappClick, error: null }),
+                }),
+              }),
+            }),
+          }
+        case 'visitors':
+          // resolveClickAttribution: select().eq().maybeSingle()
+          return {
+            select: () => ({
+              eq: () => ({
+                maybeSingle: () =>
+                  Promise.resolve({
+                    data: { first_touch: { utm_source: 'google' }, last_touch: null },
+                    error: null,
+                  }),
+              }),
+            }),
+          }
+        case 'contact_attribution':
+          // recordContactAttribution: select().eq().maybeSingle() then insert()
+          return {
+            select: () => ({
+              eq: () => ({ maybeSingle: () => Promise.resolve({ data: null, error: null }) }),
+            }),
+            insert: (row: Record<string, unknown>) => {
+              h.state.contactAttributionInsertCalls.push(row)
+              return Promise.resolve({ data: null, error: null })
+            },
+          }
+        case 'contacts':
+          // findOrCreateContact's create path (only reached when
+          // findExistingContact returns null, i.e. h.state.existingContact
+          // is set to null for a "brand new contact" test).
+          return {
+            insert: () => ({
+              select: () => ({
+                single: () =>
+                  Promise.resolve({
+                    data: { id: 'contact-new', name: 'Ada', phone: '15551230000' },
+                    error: null,
+                  }),
               }),
             }),
           }
@@ -146,11 +212,7 @@ vi.mock('@/lib/whatsapp/meta-api', () => ({
   downloadMedia: vi.fn(),
 }))
 vi.mock('@/lib/contacts/dedupe', () => ({
-  findExistingContact: vi.fn(async () => ({
-    id: 'contact-1',
-    name: 'Ada',
-    phone: '15551230000',
-  })),
+  findExistingContact: vi.fn(async () => h.state.existingContact),
   isUniqueViolation: () => false,
 }))
 vi.mock('@/lib/whatsapp/webhook-signature', () => ({
@@ -224,6 +286,10 @@ beforeEach(() => {
   h.state.afterCallbacks = []
   h.state.automationStarted = 0
   h.state.automationCompleted = 0
+  h.state.existingContact = { id: 'contact-1', name: 'Ada', phone: '15551230000' }
+  h.state.whatsappClick = null
+  h.state.conversationUpdateCalls = []
+  h.state.contactAttributionInsertCalls = []
   h.dispatchInboundToFlows.mockResolvedValue({ consumed: false })
   h.dispatchInboundToAiReply.mockResolvedValue(undefined)
   h.dispatchWebhookEvent.mockResolvedValue(undefined)
@@ -354,5 +420,76 @@ describe('inbound webhook: after() awaits automations (#368)', () => {
     // If the dispatches were fire-and-forget, completed would still be 0
     // here — the callback would have resolved before the timers fired.
     expect(h.state.automationCompleted).toBe(3)
+  })
+})
+
+describe('inbound webhook: tracking/attribution capture', () => {
+  it('a message containing a valid protocol creates contact_attribution for a brand-new contact', async () => {
+    h.state.existingContact = null // forces findOrCreateContact down the create path
+    h.state.whatsappClick = {
+      id: 'click-1',
+      tracking_link_id: 'link-1',
+      account_id: 'acc-1',
+      visitor_id: 'visitor-1',
+      session_id: 'session-1',
+    }
+
+    await runWebhook({
+      ...TEXT_MESSAGE,
+      text: { body: '(Protocolo nº: 991100768) Olá, gostaria de iniciar meu atendimento.' },
+    })
+
+    expect(h.state.contactAttributionInsertCalls).toHaveLength(1)
+    expect(h.state.contactAttributionInsertCalls[0]).toMatchObject({
+      contact_id: 'contact-new',
+      whatsapp_click_id: 'click-1',
+    })
+    expect(h.dispatchWebhookEvent).toHaveBeenCalledWith(
+      expect.anything(),
+      'acc-1',
+      'lead.attributed',
+      expect.objectContaining({ contact_id: 'contact-new' }),
+    )
+  })
+
+  it('an unrelated message for a new contact does not error or create spurious attribution', async () => {
+    h.state.existingContact = null
+    h.state.whatsappClick = null // no click matches this (nonexistent) protocol
+
+    const res = await runWebhook({ ...TEXT_MESSAGE, text: { body: 'hello, just a question' } })
+
+    expect(res).toBeTruthy()
+    expect(h.state.contactAttributionInsertCalls).toHaveLength(0)
+  })
+
+  it('a message with a referral payload populates conversations.ctwa_clid / ad_referral', async () => {
+    h.state.existingContact = null
+
+    await runWebhook({
+      ...TEXT_MESSAGE,
+      referral: { source_id: 'ad-1', ctwa_clid: 'ctwa-abc123', source_type: 'ad' },
+    })
+
+    expect(h.state.conversationUpdateCalls).toHaveLength(1)
+    expect(h.state.conversationUpdateCalls[0]).toMatchObject({
+      ctwa_clid: 'ctwa-abc123',
+    })
+    expect(h.state.contactAttributionInsertCalls).toHaveLength(1)
+    expect(h.state.contactAttributionInsertCalls[0]).toMatchObject({
+      ctwa_clid: 'ctwa-abc123',
+    })
+  })
+
+  it('does not re-run attribution for an existing contact on a repeat message', async () => {
+    // Default h.state.existingContact stays non-null (returning contact),
+    // and the conversation lookup also always "finds" an existing row, so
+    // both wasCreated and convResult.created are false — the attribution
+    // block must be skipped entirely.
+    await runWebhook({
+      ...TEXT_MESSAGE,
+      text: { body: '(Protocolo nº: 991100768) mensagem' },
+    })
+
+    expect(h.state.contactAttributionInsertCalls).toHaveLength(0)
   })
 })

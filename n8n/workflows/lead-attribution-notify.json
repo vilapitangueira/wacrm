@@ -1,0 +1,51 @@
+{
+  "name": "WACRM - Lead Attributed Notify (example)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "wacrm-lead-attributed",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Verify X-Wacrm-Signature: t=<unix>,v1=<hmac-sha256 hex> over `${t}.${rawBody}`\n// using the endpoint secret returned when the webhook was registered\n// (see docs/N8N_INTEGRATION.md). Set WACRM_WEBHOOK_SECRET as an n8n\n// credential/environment variable, not hardcoded here.\nconst crypto = require('crypto');\nconst header = $input.first().headers['x-wacrm-signature'] || '';\nconst [tPart, vPart] = header.split(',');\nconst t = (tPart || '').split('=')[1];\nconst v1 = (vPart || '').split('=')[1];\nconst rawBody = JSON.stringify($input.first().body);\nconst expected = crypto\n  .createHmac('sha256', $env.WACRM_WEBHOOK_SECRET)\n  .update(`${t}.${rawBody}`)\n  .digest('hex');\nif (expected !== v1) {\n  throw new Error('Invalid WACRM webhook signature');\n}\nreturn $input.all();"
+      },
+      "id": "verify-signature",
+      "name": "Verify Signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "text": "=New attributed lead: contact {{ $json.body.contact_id }} (source: {{ $json.body.source }})"
+      },
+      "id": "notify",
+      "name": "Notify (replace with your channel of choice)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [700, 300]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [[{ "node": "Verify Signature", "type": "main", "index": 0 }]]
+    },
+    "Verify Signature": {
+      "main": [[{ "node": "Notify (replace with your channel of choice)", "type": "main", "index": 0 }]]
+    }
+  },
+  "meta": {
+    "instructions": "Example only. Replace the 'Notify' node with a real Slack/Email/CRM-callback node. Set WACRM_WEBHOOK_SECRET in n8n's environment before enabling. See docs/N8N_INTEGRATION.md."
+  }
+}
