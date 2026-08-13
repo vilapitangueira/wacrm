@@ -274,6 +274,7 @@ export async function resolveContactAndConversation(params: {
           contactId: contactRecord.id,
           chain,
           ctwaClid,
+          ctwaReferral: referral ?? null,
         })
         await dispatchWebhookEvent(supabaseAdmin(), accountId, 'lead.attributed', {
           contact_id: contactRecord.id,

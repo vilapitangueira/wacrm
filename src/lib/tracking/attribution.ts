@@ -90,6 +90,19 @@ export interface RecordContactAttributionInput {
   contactId: string;
   chain?: ClickAttributionChain | null;
   ctwaClid?: string | null;
+  /**
+   * Raw Meta CTWA referral payload (source_url, source_id, source_type,
+   * media_type, headline, body) — Meta-only, present when the first
+   * inbound message carried a `referral` object. Never fabricated when
+   * absent (CLAUDE.md §14).
+   */
+  ctwaReferral?: Record<string, unknown> | null;
+}
+
+/** Shape of `visitors.first_touch`/`last_touch` — see migration 038. */
+interface TouchSnapshot {
+  gclid?: string | null;
+  utm_campaign?: string | null;
 }
 
 /**
@@ -109,11 +122,22 @@ export async function recordContactAttribution(
     .maybeSingle();
   if (existing) return;
 
+  const ctwaSourceId =
+    typeof input.ctwaReferral?.source_id === "string" ? input.ctwaReferral.source_id : null;
+
   const source = input.chain
     ? { kind: "tracking_link", whatsapp_click_id: input.chain.whatsappClickId }
     : input.ctwaClid
-      ? { kind: "ctwa" }
+      ? { kind: "ctwa", source_id: ctwaSourceId }
       : { kind: "unknown" };
+
+  // gclid/utm_campaign are promoted from the touch JSONB onto flat,
+  // indexed columns for dashboard filtering — not a new capture path,
+  // the values already live in first_touch/last_touch (migration 038,
+  // via public/tracker.js). last_touch wins when both are present,
+  // matching the precedence already used by recordConversion()
+  // (src/lib/marketing/conversions.ts).
+  const touch = (input.chain?.lastTouch ?? input.chain?.firstTouch ?? null) as TouchSnapshot | null;
 
   const { error } = await db.from("contact_attribution").insert({
     account_id: input.accountId,
@@ -122,6 +146,10 @@ export async function recordContactAttribution(
     visitor_id: input.chain?.visitorId ?? null,
     session_id: input.chain?.sessionId ?? null,
     ctwa_clid: input.ctwaClid ?? null,
+    ctwa_referral: input.ctwaReferral ?? null,
+    ctwa_source_id: ctwaSourceId,
+    gclid: touch?.gclid ?? null,
+    utm_campaign: touch?.utm_campaign ?? null,
     source,
     first_touch: input.chain?.firstTouch ?? null,
     last_touch: input.chain?.lastTouch ?? null,

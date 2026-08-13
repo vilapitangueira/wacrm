@@ -38,11 +38,16 @@ function makeDb(script: {
   visitor?: { first_touch: unknown; last_touch: unknown } | null;
   existingAttribution?: { id: string } | null;
   insertError?: { code?: string } | null;
+  /** Captures the row passed to contact_attribution.insert(), for assertions. */
+  insertedRows?: Record<string, unknown>[];
 }): SupabaseClient {
   let table = "";
   const builder: Record<string, unknown> = {
     select: () => builder,
-    insert: () => builder,
+    insert: (row: Record<string, unknown>) => {
+      script.insertedRows?.push(row);
+      return builder;
+    },
     eq: () => builder,
     maybeSingle: () => {
       if (table === "whatsapp_clicks") return Promise.resolve({ data: script.click ?? null, error: null });
@@ -133,5 +138,99 @@ describe("recordContactAttribution", () => {
     await expect(
       recordContactAttribution(db, { accountId: "acct-1", contactId: "contact-1" }),
     ).rejects.toBeTruthy();
+  });
+
+  it("persists the raw CTWA referral and extracts source_id onto its own column", async () => {
+    const insertedRows: Record<string, unknown>[] = [];
+    const db = makeDb({ existingAttribution: null, insertedRows });
+    const referral = {
+      source_url: "https://facebook.com/ads/123",
+      source_id: "ad-987",
+      source_type: "ad",
+      media_type: "video",
+      headline: "50% off today",
+      body: "Shop now",
+      ctwa_clid: "ctwa-abc",
+    };
+
+    await recordContactAttribution(db, {
+      accountId: "acct-1",
+      contactId: "contact-1",
+      ctwaClid: "ctwa-abc",
+      ctwaReferral: referral,
+    });
+
+    expect(insertedRows).toHaveLength(1);
+    expect(insertedRows[0]).toMatchObject({
+      ctwa_clid: "ctwa-abc",
+      ctwa_referral: referral,
+      ctwa_source_id: "ad-987",
+      source: { kind: "ctwa", source_id: "ad-987" },
+    });
+  });
+
+  it("leaves ctwa fields null when no referral was present", async () => {
+    const insertedRows: Record<string, unknown>[] = [];
+    const db = makeDb({ existingAttribution: null, insertedRows });
+
+    await recordContactAttribution(db, {
+      accountId: "acct-1",
+      contactId: "contact-1",
+      ctwaClid: "ctwa-abc",
+    });
+
+    expect(insertedRows[0]).toMatchObject({
+      ctwa_referral: null,
+      ctwa_source_id: null,
+      source: { kind: "ctwa", source_id: null },
+    });
+  });
+
+  it("promotes gclid/utm_campaign from last_touch onto flat columns, preferring last over first", async () => {
+    const insertedRows: Record<string, unknown>[] = [];
+    const db = makeDb({ existingAttribution: null, insertedRows });
+
+    await recordContactAttribution(db, {
+      accountId: "acct-1",
+      contactId: "contact-1",
+      chain: {
+        whatsappClickId: "click-1",
+        trackingLinkId: "link-1",
+        accountId: "acct-1",
+        visitorId: "visitor-1",
+        sessionId: "session-1",
+        firstTouch: { gclid: "gclid-first", utm_campaign: "campaign-first" },
+        lastTouch: { gclid: "gclid-last", utm_campaign: "campaign-last" },
+      },
+    });
+
+    expect(insertedRows[0]).toMatchObject({
+      gclid: "gclid-last",
+      utm_campaign: "campaign-last",
+    });
+  });
+
+  it("falls back to first_touch for gclid/utm_campaign when last_touch has none", async () => {
+    const insertedRows: Record<string, unknown>[] = [];
+    const db = makeDb({ existingAttribution: null, insertedRows });
+
+    await recordContactAttribution(db, {
+      accountId: "acct-1",
+      contactId: "contact-1",
+      chain: {
+        whatsappClickId: "click-1",
+        trackingLinkId: "link-1",
+        accountId: "acct-1",
+        visitorId: "visitor-1",
+        sessionId: "session-1",
+        firstTouch: { gclid: "gclid-first", utm_campaign: "campaign-first" },
+        lastTouch: null,
+      },
+    });
+
+    expect(insertedRows[0]).toMatchObject({
+      gclid: "gclid-first",
+      utm_campaign: "campaign-first",
+    });
   });
 });
