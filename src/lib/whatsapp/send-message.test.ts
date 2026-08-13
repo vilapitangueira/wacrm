@@ -149,6 +149,83 @@ describe('sendMessageToConversation — param validation (pre-DB)', () => {
   });
 });
 
+describe('sendMessageToConversation — Evolution provider (Phase 1 scope)', () => {
+  function evolutionDb(): SupabaseClient {
+    return {
+      from(table: string) {
+        if (table === 'conversations') {
+          return {
+            select: () => ({
+              eq: () => ({
+                eq: () => ({
+                  single: () =>
+                    Promise.resolve({
+                      data: {
+                        id: 'cv-1',
+                        contact: { id: 'contact-1', phone: '+15551234567' },
+                      },
+                      error: null,
+                    }),
+                }),
+              }),
+            }),
+          };
+        }
+        if (table === 'whatsapp_config') {
+          return {
+            select: () => ({
+              eq: () => ({
+                single: () =>
+                  Promise.resolve({
+                    data: {
+                      id: 'cfg-1',
+                      provider: 'evolution',
+                      evolution_base_url: 'https://evo.example.com',
+                      evolution_instance_name: 'wacrm-main',
+                      evolution_api_key: 'enc-key',
+                    },
+                    error: null,
+                  }),
+              }),
+            }),
+          };
+        }
+        throw new Error(`unexpected table in this test: ${table}`);
+      },
+    } as unknown as SupabaseClient;
+  }
+
+  it('rejects template messages for the Evolution provider before any send attempt', async () => {
+    await expect(
+      sendMessageToConversation(evolutionDb(), 'acct-1', {
+        conversationId: 'cv-1',
+        messageType: 'template',
+        templateName: 'hello_world',
+      })
+    ).rejects.toMatchObject({
+      code: 'provider_unsupported',
+      status: 400,
+    });
+  });
+
+  it('rejects interactive messages for the Evolution provider before any send attempt', async () => {
+    await expect(
+      sendMessageToConversation(evolutionDb(), 'acct-1', {
+        conversationId: 'cv-1',
+        messageType: 'interactive',
+        interactivePayload: {
+          kind: 'buttons',
+          body: 'Pick one',
+          buttons: [{ id: 'a', title: 'A' }],
+        },
+      })
+    ).rejects.toMatchObject({
+      code: 'provider_unsupported',
+      status: 400,
+    });
+  });
+});
+
 describe('SendMessageError', () => {
   it('carries a machine code and an HTTP status', () => {
     const e = new SendMessageError('meta_error', 'boom', 502);

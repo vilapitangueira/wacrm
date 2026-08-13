@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import { NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { createClient as createAdminClient } from '@supabase/supabase-js'
@@ -6,6 +7,12 @@ import {
   subscribeWabaToApp,
   verifyPhoneNumber,
 } from '@/lib/whatsapp/meta-api'
+import {
+  createInstance,
+  connectInstance,
+  getConnectionState,
+  setWebhook,
+} from '@/lib/whatsapp/providers/evolution-api'
 import { encrypt, decrypt } from '@/lib/whatsapp/encryption'
 
 /**
@@ -87,7 +94,7 @@ export async function GET() {
 
     const { data: config, error: configError } = await supabase
       .from('whatsapp_config')
-      .select('phone_number_id, access_token, status')
+      .select('phone_number_id, access_token, status, provider, evolution_base_url, evolution_instance_name, evolution_api_key, qr_code')
       .eq('account_id', accountId)
       .maybeSingle()
 
@@ -108,6 +115,37 @@ export async function GET() {
         },
         { status: 200 }
       )
+    }
+
+    if (config.provider === 'evolution') {
+      try {
+        const state = await getConnectionState({
+          baseUrl: config.evolution_base_url,
+          apiKey: decrypt(config.evolution_api_key),
+          instanceName: config.evolution_instance_name,
+        })
+        if (state === 'open') {
+          return NextResponse.json({ connected: true, provider: 'evolution', state })
+        }
+        return NextResponse.json({
+          connected: false,
+          provider: 'evolution',
+          reason: state === 'connecting' ? 'awaiting_scan' : 'disconnected',
+          state,
+          qr_code: config.qr_code ?? null,
+          message:
+            state === 'connecting'
+              ? 'Waiting for the QR code to be scanned.'
+              : 'Instance is disconnected — reconnect to get a new QR code.',
+        })
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Unknown Evolution API error'
+        console.error('[whatsapp/config GET] Evolution API check failed:', message)
+        return NextResponse.json(
+          { connected: false, provider: 'evolution', reason: 'evolution_api_error', message },
+          { status: 200 }
+        )
+      }
     }
 
     // Try to decrypt the stored token with the current ENCRYPTION_KEY.
@@ -135,7 +173,7 @@ export async function GET() {
         phoneNumberId: config.phone_number_id,
         accessToken,
       })
-      return NextResponse.json({ connected: true, phone_info: phoneInfo })
+      return NextResponse.json({ connected: true, provider: 'meta', phone_info: phoneInfo })
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unknown Meta API error'
       console.error('[whatsapp/config GET] Meta API verification failed:', message)
@@ -185,6 +223,11 @@ export async function POST(request: Request) {
     }
 
     const body = await request.json()
+
+    if (body.provider === 'evolution') {
+      return await saveEvolutionConfig(supabase, accountId, user.id, body, request)
+    }
+
     const { phone_number_id, waba_id, access_token, verify_token, pin } = body
 
     if (!access_token || !phone_number_id) {
@@ -354,6 +397,7 @@ export async function POST(request: Request) {
     // store the credentials and the error so the UI can guide the
     // user through a retry.
     const baseRow = {
+      provider: 'meta',
       phone_number_id,
       waba_id: waba_id || null,
       access_token: encryptedAccessToken,
@@ -429,6 +473,155 @@ export async function POST(request: Request) {
     console.error('Error in WhatsApp config POST:', error)
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
   }
+}
+
+/**
+ * Evolution API branch of POST /api/whatsapp/config — connect a
+ * self-hosted Evolution instance via QR code instead of Meta's
+ * Business Manager flow. Reuses the same account-scoped upsert shape
+ * as the Meta path (one whatsapp_config row per account).
+ */
+async function saveEvolutionConfig(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  accountId: string,
+  userId: string,
+  body: {
+    evolution_base_url?: string
+    evolution_instance_name?: string
+    evolution_api_key?: string
+  },
+  request: Request,
+) {
+  const { evolution_base_url, evolution_instance_name, evolution_api_key } = body
+
+  if (!evolution_base_url || !evolution_instance_name || !evolution_api_key) {
+    return NextResponse.json(
+      { error: 'evolution_base_url, evolution_instance_name and evolution_api_key are required' },
+      { status: 400 }
+    )
+  }
+
+  const { data: existing } = await supabase
+    .from('whatsapp_config')
+    .select('id')
+    .eq('account_id', accountId)
+    .maybeSingle()
+
+  // Try to create the instance; if it already exists on the Evolution
+  // side (common on a reconnect / re-save), fall back to requesting a
+  // fresh QR code for it instead.
+  let qrCode: string | null = null
+  try {
+    const result = await createInstance({
+      baseUrl: evolution_base_url,
+      apiKey: evolution_api_key,
+      instanceName: evolution_instance_name,
+    })
+    qrCode = result.qrCode
+  } catch (err) {
+    console.warn(
+      '[whatsapp/config POST evolution] createInstance failed, trying connectInstance:',
+      err instanceof Error ? err.message : err
+    )
+    try {
+      const result = await connectInstance({
+        baseUrl: evolution_base_url,
+        apiKey: evolution_api_key,
+        instanceName: evolution_instance_name,
+      })
+      qrCode = result.qrCode
+    } catch (connectErr) {
+      const message = connectErr instanceof Error ? connectErr.message : 'Unknown Evolution API error'
+      console.error('[whatsapp/config POST evolution] connectInstance failed:', message)
+      return NextResponse.json({ error: `Evolution API error: ${message}` }, { status: 400 })
+    }
+  }
+
+  let encryptedApiKey: string
+  let encryptedWebhookSecret: string
+  const webhookSecret = crypto.randomBytes(32).toString('hex')
+  try {
+    encryptedApiKey = encrypt(evolution_api_key)
+    encryptedWebhookSecret = encrypt(webhookSecret)
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unknown encryption error'
+    console.error('Encryption failed:', message)
+    return NextResponse.json(
+      {
+        error:
+          'Failed to encrypt credentials. Check that ENCRYPTION_KEY is a valid 64-character hex string in your environment variables.',
+      },
+      { status: 500 }
+    )
+  }
+
+  const baseRow = {
+    provider: 'evolution',
+    evolution_base_url,
+    evolution_instance_name,
+    evolution_api_key: encryptedApiKey,
+    evolution_webhook_secret: encryptedWebhookSecret,
+    qr_code: qrCode,
+    status: 'disconnected', // flips to 'connected' via the connection.update webhook once scanned
+    updated_at: new Date().toISOString(),
+  }
+
+  let configId: string
+  if (existing) {
+    const { error: updateError } = await supabase
+      .from('whatsapp_config')
+      .update(baseRow)
+      .eq('account_id', accountId)
+    if (updateError) {
+      console.error('Error updating whatsapp_config (evolution):', updateError)
+      return NextResponse.json({ error: 'Failed to update configuration' }, { status: 500 })
+    }
+    configId = existing.id
+  } else {
+    const { data: inserted, error: insertError } = await supabase
+      .from('whatsapp_config')
+      .insert({ account_id: accountId, user_id: userId, ...baseRow })
+      .select('id')
+      .single()
+    if (insertError || !inserted) {
+      console.error('Error inserting whatsapp_config (evolution):', insertError)
+      return NextResponse.json({ error: 'Failed to save configuration' }, { status: 500 })
+    }
+    configId = inserted.id
+  }
+
+  // Best-effort: push the webhook URL + secret to the Evolution
+  // instance so the user doesn't have to paste it in manually. Exact
+  // field names vary across Evolution API versions — a failure here
+  // doesn't fail the save; the settings UI also shows the URL/secret
+  // for manual configuration as a fallback.
+  const appUrl = process.env.NEXT_PUBLIC_SITE_URL?.trim().replace(/\/+$/, '') || new URL(request.url).origin
+  const webhookUrl = `${appUrl}/api/whatsapp/webhook/evolution/${configId}`
+  {
+    try {
+      await setWebhook({
+        baseUrl: evolution_base_url,
+        apiKey: evolution_api_key,
+        instanceName: evolution_instance_name,
+        webhookUrl,
+        webhookSecret,
+      })
+    } catch (err) {
+      console.warn(
+        '[whatsapp/config POST evolution] setWebhook failed (non-fatal, configure manually):',
+        err instanceof Error ? err.message : err
+      )
+    }
+  }
+
+  return NextResponse.json({
+    success: true,
+    saved: true,
+    provider: 'evolution',
+    qr_code: qrCode,
+    webhook_url: webhookUrl,
+    webhook_secret: webhookSecret,
+  })
 }
 
 /**

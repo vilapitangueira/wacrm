@@ -21,6 +21,9 @@ export const API_SCOPES = [
   'conversations:read',
   'broadcasts:send',
   'webhooks:manage',
+  'tracking_links:read',
+  'tracking_links:write',
+  'conversions:write',
 ] as const;
 
 export type ApiScope = (typeof API_SCOPES)[number];
@@ -34,6 +37,9 @@ export const SCOPE_DESCRIPTIONS: Record<ApiScope, string> = {
   'conversations:read': 'List and read conversations',
   'broadcasts:send': 'Launch broadcast campaigns',
   'webhooks:manage': 'Register and manage outbound event webhooks',
+  'tracking_links:read': 'List and read WhatsApp tracking links',
+  'tracking_links:write': 'Create WhatsApp tracking links',
+  'conversions:write': 'Record conversions (lead qualified, deal won, sale)',
 };
 
 /** Type-narrow an unknown value into a valid `ApiScope`. */

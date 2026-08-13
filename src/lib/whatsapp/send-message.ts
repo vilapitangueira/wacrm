@@ -30,6 +30,11 @@ import {
   type MediaKind,
 } from '@/lib/whatsapp/meta-api';
 import {
+  sendTextMessage as evolutionSendTextMessage,
+  sendMediaMessage as evolutionSendMediaMessage,
+  type EvolutionMediaKind,
+} from '@/lib/whatsapp/providers/evolution-api';
+import {
   validateInteractivePayload,
   interactivePayloadPreviewText,
   type InteractiveMessagePayload,
@@ -262,22 +267,47 @@ export async function sendMessageToConversation(
     );
   }
 
-  const accessToken = decrypt(config.access_token);
+  // Evolution API is Phase 1: text + media only. Meta-only concepts
+  // (approved templates, interactive button/list menus) have no
+  // Evolution/Baileys equivalent yet — see docs/WHATSAPP_PROVIDERS.md.
+  if (
+    config.provider === 'evolution' &&
+    (messageType === 'template' || messageType === 'interactive')
+  ) {
+    throw new SendMessageError(
+      'provider_unsupported',
+      `"${messageType}" messages are not supported yet for the Evolution API provider.`,
+      400
+    );
+  }
 
-  // Self-heal legacy CBC ciphertexts. Fire-and-forget; idempotent.
-  if (isLegacyFormat(config.access_token)) {
-    void db
-      .from('whatsapp_config')
-      .update({ access_token: encrypt(accessToken) })
-      .eq('id', config.id)
-      .then(({ error }: { error: { message: string } | null }) => {
-        if (error) {
-          console.warn(
-            '[send-message] access_token GCM upgrade failed:',
-            error.message
-          );
-        }
-      });
+  let accessToken = '';
+  let evolutionCreds: { baseUrl: string; apiKey: string; instanceName: string } | null = null;
+
+  if (config.provider === 'evolution') {
+    evolutionCreds = {
+      baseUrl: config.evolution_base_url,
+      instanceName: config.evolution_instance_name,
+      apiKey: decrypt(config.evolution_api_key),
+    };
+  } else {
+    accessToken = decrypt(config.access_token);
+
+    // Self-heal legacy CBC ciphertexts. Fire-and-forget; idempotent.
+    if (isLegacyFormat(config.access_token)) {
+      void db
+        .from('whatsapp_config')
+        .update({ access_token: encrypt(accessToken) })
+        .eq('id', config.id)
+        .then(({ error }: { error: { message: string } | null }) => {
+          if (error) {
+            console.warn(
+              '[send-message] access_token GCM upgrade failed:',
+              error.message
+            );
+          }
+        });
+    }
   }
 
   // Resolve the reply target to its Meta message_id. The parent must
@@ -330,6 +360,29 @@ export async function sendMessageToConversation(
   }
 
   const attempt = async (phone: string): Promise<string> => {
+    if (config.provider === 'evolution') {
+      if (isMediaKind) {
+        const result = await evolutionSendMediaMessage({
+          baseUrl: evolutionCreds!.baseUrl,
+          apiKey: evolutionCreds!.apiKey,
+          instanceName: evolutionCreds!.instanceName,
+          to: phone,
+          kind: messageType as EvolutionMediaKind,
+          link: mediaUrl!,
+          caption: contentText || undefined,
+          filename: filename || undefined,
+        });
+        return result.messageId;
+      }
+      const result = await evolutionSendTextMessage({
+        baseUrl: evolutionCreds!.baseUrl,
+        apiKey: evolutionCreds!.apiKey,
+        instanceName: evolutionCreds!.instanceName,
+        to: phone,
+        text: contentText!,
+      });
+      return result.messageId;
+    }
     if (messageType === 'template') {
       const result = await sendTemplateMessage({
         phoneNumberId: config.phone_number_id,
@@ -425,9 +478,9 @@ export async function sendMessageToConversation(
     if (lastError) throw lastError;
   } catch (err) {
     const message =
-      err instanceof Error ? err.message : 'Unknown Meta API error';
-    console.error('[send-message] Meta send failed for all variants:', message);
-    throw new SendMessageError('meta_error', `Meta API error: ${message}`, 502);
+      err instanceof Error ? err.message : `Unknown ${config.provider} API error`;
+    console.error(`[send-message] ${config.provider} send failed for all variants:`, message);
+    throw new SendMessageError(`${config.provider}_error`, `${config.provider} API error: ${message}`, 502);
   }
 
   if (workingPhone !== sanitizedPhone) {

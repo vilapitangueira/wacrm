@@ -35,6 +35,7 @@ const MASKED_TOKEN = '••••••••••••••••';
 
 type ConnectionStatus = 'connected' | 'disconnected' | 'unknown';
 type ResetReason = 'token_corrupted' | 'meta_api_error' | null;
+type WhatsappProvider = 'meta' | 'evolution';
 
 export function WhatsAppConfig() {
   const t = useTranslations('Settings.whatsapp');
@@ -70,6 +71,19 @@ export function WhatsAppConfig() {
   const [pin, setPin] = useState('');
   const [tokenEdited, setTokenEdited] = useState(false);
 
+  // Which gateway this account is connected through. Defaults to Meta
+  // (the original, still-default provider) until a saved row says
+  // otherwise. Evolution API is a self-hosted, QR-code-paired
+  // alternative — see docs/WHATSAPP_PROVIDERS.md.
+  const [provider, setProvider] = useState<WhatsappProvider>('meta');
+  const [evolutionBaseUrl, setEvolutionBaseUrl] = useState('');
+  const [evolutionInstanceName, setEvolutionInstanceName] = useState('');
+  const [evolutionApiKey, setEvolutionApiKey] = useState('');
+  const [evolutionApiKeyEdited, setEvolutionApiKeyEdited] = useState(false);
+  const [qrCode, setQrCode] = useState<string | null>(null);
+  const [evolutionWebhookUrl, setEvolutionWebhookUrl] = useState('');
+  const [evolutionWebhookSecret, setEvolutionWebhookSecret] = useState('');
+
   // True once /register has succeeded on Meta's side (timestamp set
   // in the row). When false, the saved config is metadata-only and
   // Meta will silently drop every inbound event — that's the
@@ -94,6 +108,16 @@ export function WhatsAppConfig() {
       ? `${window.location.origin}/api/whatsapp/webhook`
       : '';
 
+  // Evolution's webhook URL is per-account (config.id in the path —
+  // see docs/WHATSAPP_PROVIDERS.md). Prefer the URL just returned by
+  // save (carries the freshest secret); fall back to reconstructing it
+  // from the loaded config id after a page reload.
+  const displayedEvolutionWebhookUrl =
+    evolutionWebhookUrl ||
+    (config?.id && typeof window !== 'undefined'
+      ? `${window.location.origin}/api/whatsapp/webhook/evolution/${config.id}`
+      : '');
+
   const fetchConfig = useCallback(async (acctId: string) => {
     setLoading(true);
     try {
@@ -115,20 +139,33 @@ export function WhatsAppConfig() {
 
       if (data) {
         setConfig(data);
+        const rowProvider: WhatsappProvider = data.provider === 'evolution' ? 'evolution' : 'meta';
+        setProvider(rowProvider);
         setPhoneNumberId(data.phone_number_id || '');
         setWabaId(data.waba_id || '');
         setAccessToken(MASKED_TOKEN);
         setVerifyToken('');
         setPin('');
         setTokenEdited(false);
+        setEvolutionBaseUrl(data.evolution_base_url || '');
+        setEvolutionInstanceName(data.evolution_instance_name || '');
+        setEvolutionApiKey(rowProvider === 'evolution' ? MASKED_TOKEN : '');
+        setEvolutionApiKeyEdited(false);
+        setQrCode(data.qr_code ?? null);
       } else {
         setConfig(null);
+        setProvider('meta');
         setPhoneNumberId('');
         setWabaId('');
         setAccessToken('');
         setVerifyToken('');
         setPin('');
         setTokenEdited(false);
+        setEvolutionBaseUrl('');
+        setEvolutionInstanceName('');
+        setEvolutionApiKey('');
+        setEvolutionApiKeyEdited(false);
+        setQrCode(null);
       }
       // Clear any stale probe result when reloading the row.
       setRegistrationProbe(null);
@@ -143,10 +180,14 @@ export function WhatsAppConfig() {
             setConnectionStatus('connected');
             setResetReason(null);
             setStatusMessage('');
+            setQrCode(null);
           } else {
             setConnectionStatus('disconnected');
             setResetReason(payload.needs_reset ? 'token_corrupted' : payload.reason === 'meta_api_error' ? 'meta_api_error' : null);
             setStatusMessage(payload.message || '');
+            if (payload.provider === 'evolution' && payload.qr_code) {
+              setQrCode(payload.qr_code);
+            }
           }
         } catch (err) {
           console.error('Health check failed:', err);
@@ -182,7 +223,62 @@ export function WhatsAppConfig() {
     fetchConfig(accountId);
   }, [authLoading, profileLoading, user?.id, accountId, fetchConfig]);
 
+  async function handleSaveEvolution() {
+    if (!evolutionBaseUrl.trim() || !evolutionInstanceName.trim()) {
+      toast.error('Base URL and Instance Name are required');
+      return;
+    }
+    if (!config && (!evolutionApiKey.trim() || !evolutionApiKeyEdited)) {
+      toast.error('API Key is required for initial setup');
+      return;
+    }
+    if (config && !evolutionApiKeyEdited) {
+      toast.error('Please re-enter the API Key to save changes');
+      return;
+    }
+
+    try {
+      setSaving(true);
+      const res = await fetch('/api/whatsapp/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'evolution',
+          evolution_base_url: evolutionBaseUrl.trim().replace(/\/+$/, ''),
+          evolution_instance_name: evolutionInstanceName.trim(),
+          evolution_api_key: evolutionApiKey.trim(),
+        }),
+      });
+      const data = await res.json();
+
+      if (!res.ok) {
+        toast.error(data.error || 'Failed to save configuration');
+        return;
+      }
+
+      setQrCode(data.qr_code ?? null);
+      setEvolutionWebhookUrl(data.webhook_url ?? '');
+      setEvolutionWebhookSecret(data.webhook_secret ?? '');
+      toast.success(
+        data.qr_code
+          ? 'Instance created — scan the QR code with WhatsApp Business to finish connecting.'
+          : 'Evolution instance saved. Waiting for connection…',
+      );
+
+      if (accountId) await fetchConfig(accountId);
+    } catch (err) {
+      console.error('Save error:', err);
+      toast.error('Failed to save configuration');
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function handleSave() {
+    if (provider === 'evolution') {
+      return handleSaveEvolution();
+    }
+
     if (!phoneNumberId.trim()) {
       toast.error('Phone Number ID is required');
       return;
@@ -355,6 +451,13 @@ export function WhatsAppConfig() {
       setAccessToken('');
       setVerifyToken('');
       setTokenEdited(false);
+      setEvolutionBaseUrl('');
+      setEvolutionInstanceName('');
+      setEvolutionApiKey('');
+      setEvolutionApiKeyEdited(false);
+      setQrCode(null);
+      setEvolutionWebhookUrl('');
+      setEvolutionWebhookSecret('');
       setConnectionStatus('disconnected');
       setResetReason(null);
       setStatusMessage('');
@@ -365,6 +468,31 @@ export function WhatsAppConfig() {
       setResetting(false);
     }
   }
+
+  // Poll for QR-scan / connection while an Evolution instance is
+  // pending — Evolution pushes connection.update to our webhook, but
+  // polling here means the UI updates even if the webhook hasn't been
+  // configured on the instance yet (manual-paste fallback).
+  useEffect(() => {
+    if (provider !== 'evolution' || !config || connectionStatus === 'connected') return;
+    const interval = setInterval(async () => {
+      try {
+        const res = await fetch('/api/whatsapp/config/qr');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.connected) {
+          setConnectionStatus('connected');
+          setQrCode(null);
+          toast.success('WhatsApp connected!');
+        } else if (data.qr_code) {
+          setQrCode(data.qr_code);
+        }
+      } catch {
+        // Best-effort — a missed poll just tries again next tick.
+      }
+    }, 5000);
+    return () => clearInterval(interval);
+  }, [provider, config, connectionStatus]);
 
   function handleCopyWebhookUrl() {
     navigator.clipboard.writeText(webhookUrl);
@@ -396,6 +524,40 @@ export function WhatsAppConfig() {
       <div className="grid gap-6 lg:grid-cols-[1fr_380px]">
       {/* Main config form */}
       <div className="space-y-6">
+        {/* Provider selector — which WhatsApp gateway this account
+            connects through. Meta is the official Business Cloud API
+            (Business Manager required); Evolution API is a self-hosted
+            gateway paired via QR code, no Business Manager needed. */}
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-foreground text-base">WhatsApp Provider</CardTitle>
+            <CardDescription className="text-muted-foreground">
+              Choose how wacrm connects to WhatsApp. Changing this after a number is
+              already connected starts a fresh connection.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <div className="flex gap-2">
+              <Button
+                type="button"
+                variant={provider === 'meta' ? 'default' : 'outline'}
+                onClick={() => setProvider('meta')}
+                className={provider === 'meta' ? 'bg-primary text-primary-foreground' : 'border-border text-muted-foreground hover:text-foreground hover:bg-muted'}
+              >
+                Meta Cloud API
+              </Button>
+              <Button
+                type="button"
+                variant={provider === 'evolution' ? 'default' : 'outline'}
+                onClick={() => setProvider('evolution')}
+                className={provider === 'evolution' ? 'bg-primary text-primary-foreground' : 'border-border text-muted-foreground hover:text-foreground hover:bg-muted'}
+              >
+                Evolution API
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+
         {/* Corrupted-token reset banner */}
         {showResetBanner && (
           <Alert className="bg-amber-950/40 border-amber-600/40">
@@ -456,7 +618,7 @@ export function WhatsAppConfig() {
             without a successful /register call the number won't
             receive inbound events. Surface this dimension separately
             so users don't trust a misleading green banner. */}
-        {config && (
+        {config && provider === 'meta' && (
           <Alert
             className={
               isRegistered
@@ -554,7 +716,8 @@ export function WhatsAppConfig() {
           </Alert>
         )}
 
-        {/* API Credentials */}
+        {/* API Credentials — Meta Cloud API */}
+        {provider === 'meta' && (
         <Card>
           <CardHeader>
             <CardTitle className="text-foreground">{t('apiCredentialsTitle')}</CardTitle>
@@ -652,8 +815,98 @@ export function WhatsAppConfig() {
             </div>
           </CardContent>
         </Card>
+        )}
 
-        {/* Webhook URL */}
+        {/* API Credentials — Evolution API */}
+        {provider === 'evolution' && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-foreground">Evolution Instance</CardTitle>
+            <CardDescription className="text-muted-foreground">
+              Enter the address and API key of your self-hosted Evolution API instance.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="space-y-2">
+              <Label className="text-muted-foreground">Base URL</Label>
+              <Input
+                placeholder="https://evolution.yourdomain.com"
+                value={evolutionBaseUrl}
+                onChange={(e) => setEvolutionBaseUrl(e.target.value)}
+                className="bg-muted border-border text-foreground placeholder:text-muted-foreground"
+              />
+            </div>
+
+            <div className="space-y-2">
+              <Label className="text-muted-foreground">Instance Name</Label>
+              <Input
+                placeholder="e.g. wacrm-main"
+                value={evolutionInstanceName}
+                onChange={(e) => setEvolutionInstanceName(e.target.value)}
+                className="bg-muted border-border text-foreground placeholder:text-muted-foreground"
+              />
+            </div>
+
+            <div className="space-y-2">
+              <Label className="text-muted-foreground">API Key</Label>
+              <div className="relative">
+                <Input
+                  type={showToken ? 'text' : 'password'}
+                  placeholder="Your Evolution instance API key"
+                  value={evolutionApiKey}
+                  onChange={(e) => {
+                    setEvolutionApiKey(e.target.value);
+                    setEvolutionApiKeyEdited(true);
+                  }}
+                  onFocus={() => {
+                    if (evolutionApiKey === MASKED_TOKEN) {
+                      setEvolutionApiKey('');
+                      setEvolutionApiKeyEdited(true);
+                    }
+                  }}
+                  className="bg-muted border-border text-foreground placeholder:text-muted-foreground pr-10"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowToken(!showToken)}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors"
+                >
+                  {showToken ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                </button>
+              </div>
+              {config && !evolutionApiKeyEdited && (
+                <p className="text-xs text-muted-foreground">
+                  {t('tokenHidden')}
+                </p>
+              )}
+            </div>
+          </CardContent>
+        </Card>
+        )}
+
+        {/* QR code — Evolution only, shown while pairing is pending */}
+        {provider === 'evolution' && qrCode && connectionStatus !== 'connected' && (
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-foreground text-base">Scan to connect</CardTitle>
+              <CardDescription className="text-muted-foreground">
+                Open WhatsApp Business on the phone → Linked Devices → Link a Device, and
+                scan this code. It refreshes automatically while you wait.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="flex justify-center">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={qrCode.startsWith('data:') ? qrCode : `data:image/png;base64,${qrCode}`}
+                alt="WhatsApp pairing QR code"
+                className="size-56 rounded border border-border bg-white p-2"
+              />
+            </CardContent>
+          </Card>
+        )}
+
+        {/* Webhook URL — Meta */}
+        {provider === 'meta' && (
         <Card>
           <CardHeader>
             <CardTitle className="text-foreground">{t('webhookTitle')}</CardTitle>
@@ -682,6 +935,74 @@ export function WhatsAppConfig() {
             </div>
           </CardContent>
         </Card>
+        )}
+
+        {/* Webhook URL — Evolution. Auto-configured best-effort on save;
+            shown here as a manual-paste fallback since Evolution's
+            remote webhook-config endpoint varies across versions. */}
+        {provider === 'evolution' && displayedEvolutionWebhookUrl && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-foreground">Webhook Configuration</CardTitle>
+            <CardDescription className="text-muted-foreground">
+              wacrm tries to configure this automatically on save. If your instance
+              didn&apos;t pick it up, paste these into the instance&apos;s webhook settings manually.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="space-y-2">
+              <Label className="text-muted-foreground">Webhook URL</Label>
+              <div className="flex gap-2">
+                <Input
+                  readOnly
+                  value={displayedEvolutionWebhookUrl}
+                  className="bg-muted border-border text-muted-foreground font-mono text-sm"
+                />
+                <Button
+                  variant="outline"
+                  size="icon"
+                  onClick={() => {
+                    navigator.clipboard.writeText(displayedEvolutionWebhookUrl);
+                    toast.success('Webhook URL copied to clipboard');
+                  }}
+                  className="shrink-0 border-border text-muted-foreground hover:text-foreground hover:bg-muted"
+                >
+                  <Copy className="size-4" />
+                </Button>
+              </div>
+            </div>
+            {evolutionWebhookSecret && (
+              <div className="space-y-2">
+                <Label className="text-muted-foreground">
+                  Webhook Secret (header <code>X-Webhook-Secret</code>)
+                </Label>
+                <div className="flex gap-2">
+                  <Input
+                    readOnly
+                    value={evolutionWebhookSecret}
+                    className="bg-muted border-border text-muted-foreground font-mono text-sm"
+                  />
+                  <Button
+                    variant="outline"
+                    size="icon"
+                    onClick={() => {
+                      navigator.clipboard.writeText(evolutionWebhookSecret);
+                      toast.success('Webhook secret copied to clipboard');
+                    }}
+                    className="shrink-0 border-border text-muted-foreground hover:text-foreground hover:bg-muted"
+                  >
+                    <Copy className="size-4" />
+                  </Button>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  Shown once, right after saving. Reset the configuration and save again to
+                  generate a new one if you lose it.
+                </p>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+        )}
 
         {/* Action Buttons */}
         <div className="flex flex-wrap gap-3">
@@ -750,6 +1071,26 @@ export function WhatsAppConfig() {
             </CardDescription>
           </CardHeader>
           <CardContent>
+            {provider === 'evolution' ? (
+              <div className="space-y-3 text-sm text-muted-foreground">
+                <p>
+                  1. Enter your Evolution instance&apos;s Base URL, Instance Name, and API Key
+                  on the left, then click Save Configuration.
+                </p>
+                <p>
+                  2. A QR code appears — open WhatsApp Business on the phone that will
+                  represent this account, go to Linked Devices → Link a Device, and scan it.
+                </p>
+                <p>
+                  3. Once scanned, the connection status above flips to Connected
+                  automatically — no restart needed.
+                </p>
+                <p className="pt-2 border-t border-border">
+                  Evolution API is a self-hosted, open-source WhatsApp gateway — you need
+                  your own running instance (URL + API key) before connecting here.
+                </p>
+              </div>
+            ) : (
             <Accordion>
               <AccordionItem className="border-border">
                 <AccordionTrigger className="text-muted-foreground hover:text-foreground hover:no-underline">
@@ -819,16 +1160,21 @@ export function WhatsAppConfig() {
                 </AccordionContent>
               </AccordionItem>
             </Accordion>
+            )}
 
             <div className="mt-4 pt-4 border-t border-border">
               <a
-                href="https://developers.facebook.com/docs/whatsapp/cloud-api/get-started"
+                href={
+                  provider === 'evolution'
+                    ? 'https://doc.evolution-api.com'
+                    : 'https://developers.facebook.com/docs/whatsapp/cloud-api/get-started'
+                }
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 text-sm text-primary hover:text-primary/80 transition-colors"
               >
                 <ExternalLink className="size-3.5" />
-                {t('metaDocs')}
+                {provider === 'evolution' ? 'Evolution API Documentation' : t('metaDocs')}
               </a>
             </div>
           </CardContent>

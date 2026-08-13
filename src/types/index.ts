@@ -269,9 +269,13 @@ export interface MessageReaction {
 export interface WhatsAppConfig {
   id: string;
   user_id: string;
-  phone_number_id: string;
+  /** Which WhatsApp gateway this account connects through. Defaults to 'meta'. */
+  provider?: 'meta' | 'evolution';
+  /** Meta-only. Null on an 'evolution' row. */
+  phone_number_id?: string | null;
   waba_id?: string;
-  access_token: string;
+  /** Meta-only (encrypted). Null on an 'evolution' row. */
+  access_token?: string | null;
   verify_token?: string;
   status: 'connected' | 'disconnected';
   connected_at?: string;
@@ -279,12 +283,19 @@ export interface WhatsAppConfig {
    * Set when POST /{phone_number_id}/register last succeeded. NULL
    * means the number was saved but never actually subscribed for
    * webhooks on Meta's side — inbound events will be silently lost.
+   * Meta-only.
    */
   registered_at?: string;
-  /** Set when POST /{waba_id}/subscribed_apps last succeeded. */
+  /** Set when POST /{waba_id}/subscribed_apps last succeeded. Meta-only. */
   subscribed_apps_at?: string;
-  /** Last error from /register; cleared on success. */
+  /** Last error from /register; cleared on success. Meta-only. */
   last_registration_error?: string;
+  /** Evolution-only fields — see docs/WHATSAPP_PROVIDERS.md. */
+  evolution_base_url?: string | null;
+  evolution_instance_name?: string | null;
+  evolution_api_key?: string | null;
+  /** Transient base64 QR PNG for the pairing flow; null once connected. */
+  qr_code?: string | null;
 }
 
 // Raw Meta status enum. We persist this verbatim from Meta (sync + webhook)
